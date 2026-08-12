@@ -10,6 +10,7 @@ Currently loads the following data:
 | -- | -- |
 | `users` | All users in the organization |
 | `calendar_events` | Primary-calendar events per active root-OU user |
+| `gmail_messages` | Gmail messages with a configured label, per fixed mailbox |
 
 ## Usage
 
@@ -24,6 +25,22 @@ and a `.dlt/config.toml` with your admin email address:
 ```toml
 admin_user_email = "some-admin@your-domain.com"
 ```
+
+`gmail_messages` additionally requires two config values — a fixed mailbox
+list (NOT every domain user) and the label name(s) to scope the sync to:
+
+```toml
+gmail_mailboxes = ["someone@your-domain.com", "someone-else@your-domain.com"]
+gmail_label_names = ["Some Label"]
+```
+
+or the equivalent env vars, `GMAIL_MAILBOXES` / `GMAIL_LABEL_NAMES`, each a
+JSON array string — e.g. `GMAIL_MAILBOXES='["someone@your-domain.com"]'`. The
+domain-wide-delegation service account needs the
+`https://www.googleapis.com/auth/gmail.readonly` scope authorized in the
+Workspace Admin console (Security -> API controls -> Domain-wide delegation)
+alongside the existing Calendar/Directory scopes — this is a manual step, not
+something this package can do for you.
 
 and then run the default source with optional list references:
 

@@ -1,5 +1,6 @@
 """A source loading entities from Google Workspace"""
 
+import base64
 import json
 import logging
 from datetime import datetime, timedelta, timezone
@@ -9,7 +10,7 @@ import dlt
 from dlt.common.typing import TDataItem
 from dlt.sources import DltResource
 from googleapiclient.errors import HttpError
-from .api_client import get_calendar_service, get_directory_service
+from .api_client import get_calendar_service, get_directory_service, get_gmail_service
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +39,7 @@ def _http_error_reason(err: HttpError) -> Optional[str]:
 class Table(StrEnum):
     USERS = "users"
     CALENDAR_EVENTS = "calendar_events"
+    GMAIL_MESSAGES = "gmail_messages"
 
 
 # Event types mirrored from the org-calendar-source Pipedream component so the
@@ -205,13 +207,163 @@ async def calendar_events(
                 break
 
 
+def _gmail_header(headers: List[Dict[str, str]], name: str) -> Optional[str]:
+    name_lower = name.lower()
+    for header in headers or []:
+        if header.get("name", "").lower() == name_lower:
+            return header.get("value")
+    return None
+
+
+def _decode_gmail_body_data(data: str) -> str:
+    return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)).decode(
+        "utf-8", errors="replace"
+    )
+
+
+def _extract_gmail_body(payload: Dict[str, Any]) -> Dict[str, Optional[str]]:
+    """Walk a Gmail message payload's MIME tree for the text/plain and
+    text/html bodies (recurses into `parts` for multipart messages)."""
+    body: Dict[str, Optional[str]] = {"text": None, "html": None}
+
+    def _walk(part: Dict[str, Any]) -> None:
+        mime_type = part.get("mimeType", "")
+        data = (part.get("body") or {}).get("data")
+        if data:
+            if mime_type == "text/plain" and body["text"] is None:
+                body["text"] = _decode_gmail_body_data(data)
+            elif mime_type == "text/html" and body["html"] is None:
+                body["html"] = _decode_gmail_body_data(data)
+        for child in part.get("parts") or []:
+            _walk(child)
+
+    _walk(payload)
+    return body
+
+
+def _resolve_gmail_label_ids(gmail_service, label_names: Sequence[str]) -> List[str]:
+    """Resolve human-readable label names to their IDs for this mailbox.
+
+    Custom label IDs are mailbox-specific even for an identically-named label,
+    so this must be re-resolved per mailbox (can't cache across users). System
+    labels (INBOX, IMPORTANT, ...) already have id == name, so this also just
+    works for those without any special-casing.
+    """
+    available = (
+        gmail_service.users().labels().list(userId="me").execute().get("labels", [])
+    )
+    by_name = {label["name"].lower(): label["id"] for label in available}
+
+    label_ids = []
+    for name in label_names:
+        label_id = by_name.get(name.lower())
+        if label_id is None:
+            logger.warning("Gmail label %r not found for this mailbox — skipping", name)
+            continue
+        label_ids.append(label_id)
+    return label_ids
+
+
+def _shape_gmail_message(
+    message: Dict[str, Any], mailbox_owner_email: str
+) -> Dict[str, Any]:
+    payload = message.get("payload") or {}
+    headers = payload.get("headers") or []
+    body = _extract_gmail_body(payload)
+
+    return {
+        "id": message["id"],
+        "thread_id": message.get("threadId"),
+        "mailbox_owner_email": mailbox_owner_email,
+        "from_email": _gmail_header(headers, "From"),
+        "to_emails": _gmail_header(headers, "To"),
+        "cc_emails": _gmail_header(headers, "Cc"),
+        "subject": _gmail_header(headers, "Subject"),
+        "sent_at": _gmail_header(headers, "Date"),
+        "internal_date": message.get("internalDate"),
+        "label_ids": message.get("labelIds") or [],
+        "snippet": message.get("snippet"),
+        "body_text": body["text"],
+        "body_html": body["html"],
+    }
+
+
+@dlt.resource(
+    parallelized=True,
+    write_disposition="merge",
+    primary_key="id",
+    merge_key="id",
+)
+def gmail_messages(
+    mailboxes: Sequence[str] = dlt.config["gmail_mailboxes"],
+    label_names: Sequence[str] = dlt.config["gmail_label_names"],
+) -> Iterable[TDataItem]:
+    """One row per Gmail message carrying at least one of `label_names`, for
+    each mailbox in `mailboxes`.
+
+    Unlike `users`/`calendar_events`, this does NOT iterate every domain user
+    — `mailboxes` is a fixed, explicitly-configured list, impersonated via the
+    same domain-wide-delegation service account. Read-only (gmail.readonly)
+    scope only — never modifies, sends, labels, or deletes mail.
+
+    Label-scoped at the API call itself (`labelIds` on `messages.list`), not
+    pulled-then-filtered client-side — mailboxes can be large, so this only
+    ever fetches the messages the configured label(s) already narrow down to.
+    A message matching more than one configured label is only fetched once
+    (`seen_message_ids`), not once per matching label.
+    """
+    for mailbox in mailboxes:
+        gmail_service = get_gmail_service(mailbox)
+        label_ids = _resolve_gmail_label_ids(gmail_service, label_names)
+        if not label_ids:
+            logger.warning(
+                "No matching Gmail labels %s for %s — skipping mailbox",
+                label_names,
+                mailbox,
+            )
+            continue
+
+        seen_message_ids: set = set()
+        for label_id in label_ids:
+            page_token = None
+            while True:
+                results = (
+                    gmail_service.users()
+                    .messages()
+                    .list(
+                        userId="me",
+                        labelIds=[label_id],
+                        maxResults=500,
+                        pageToken=page_token,
+                    )
+                    .execute()
+                )
+
+                for ref in results.get("messages", []):
+                    if ref["id"] in seen_message_ids:
+                        continue
+                    seen_message_ids.add(ref["id"])
+
+                    message = (
+                        gmail_service.users()
+                        .messages()
+                        .get(userId="me", id=ref["id"], format="full")
+                        .execute()
+                    )
+                    yield _shape_gmail_message(message, mailbox_owner_email=mailbox)
+
+                page_token = results.get("nextPageToken")
+                if not page_token:
+                    break
+
+
 @dlt.source(name="google_workspace")
 def source(domain: str, limit=-1) -> Sequence[DltResource]:
     my_users = users(domain=domain)
     if limit > 0:
         my_users = my_users.add_limit(limit)
 
-    return (my_users | user_details()), (my_users | calendar_events())
+    return (my_users | user_details()), (my_users | calendar_events()), gmail_messages()
 
 
 __all__ = ["source"]
