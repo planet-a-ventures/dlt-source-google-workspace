@@ -294,24 +294,34 @@ def _shape_gmail_message(
     primary_key="id",
     merge_key="id",
 )
-def gmail_messages(
-    mailboxes: Sequence[str] = dlt.config["gmail_mailboxes"],
-    label_names: Sequence[str] = dlt.config["gmail_label_names"],
-) -> Iterable[TDataItem]:
-    """One row per Gmail message carrying at least one of `label_names`, for
-    each mailbox in `mailboxes`.
+def gmail_messages() -> Iterable[TDataItem]:
+    """One row per Gmail message carrying at least one configured label, for
+    each mailbox in `gmail_mailboxes`.
 
     Unlike `users`/`calendar_events`, this does NOT iterate every domain user
-    — `mailboxes` is a fixed, explicitly-configured list, impersonated via the
-    same domain-wide-delegation service account. Read-only (gmail.readonly)
-    scope only — never modifies, sends, labels, or deletes mail.
+    — `gmail_mailboxes` is a fixed, explicitly-configured list, impersonated
+    via the same domain-wide-delegation service account. Read-only
+    (gmail.readonly) scope only — never modifies, sends, labels, or deletes
+    mail.
 
     Label-scoped at the API call itself (`labelIds` on `messages.list`), not
     pulled-then-filtered client-side — mailboxes can be large, so this only
     ever fetches the messages the configured label(s) already narrow down to.
     A message matching more than one configured label is only fetched once
     (`seen_message_ids`), not once per matching label.
+
+    `mailboxes`/`label_names` are looked up here as plain local variables,
+    NOT as function parameter defaults — `dlt.config[...]` resolves eagerly
+    wherever it's written, and as a parameter default that happens at
+    module-IMPORT time, handing `@dlt.resource` a real (mutable) list to
+    reflect into a `dataclasses.dataclass` field default. Python dataclasses
+    reject mutable field defaults outright (`ValueError: mutable default
+    <class 'list'> for field ... is not allowed`) — resolving inside the
+    function body sidesteps this entirely.
     """
+    mailboxes: Sequence[str] = dlt.config["gmail_mailboxes"]
+    label_names: Sequence[str] = dlt.config["gmail_label_names"]
+
     for mailbox in mailboxes:
         gmail_service = get_gmail_service(mailbox)
         label_ids = _resolve_gmail_label_ids(gmail_service, label_names)
