@@ -27,6 +27,12 @@ jobs:
         env:
           GOOGLE_WORKSPACE_SERVICE_ACCOUNT_INFO: ${{ secrets.GOOGLE_WORKSPACE_SERVICE_ACCOUNT_INFO }}
           ADMIN_USER_EMAIL: ${{ secrets.ADMIN_USER_EMAIL }}
+          # Not secret (no real mailbox/label needed) — gmail_messages' config
+          # is resolved as soon as the package is imported (same eager-lookup
+          # pattern as the two vars above), so test collection needs *some*
+          # value here even though test_noop.py never actually calls it.
+          GMAIL_MAILBOXES: '["test@example.com"]'
+          GMAIL_LABEL_NAMES: '["Test Label"]'
   build:
     name: Build distribution 📦
     runs-on: ubuntu-latest
