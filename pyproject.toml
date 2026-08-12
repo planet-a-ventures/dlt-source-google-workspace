@@ -11,7 +11,7 @@ dependencies = [
 ]
 authors = [{ name = "Planet A Ventures" }]
 maintainers = [
-    { name = "Joscha Feth", email = "joscha@planet-a.com" },
+    { name = "Mehmet Celimli", email = "mehmet@planet-a.com" },
 ]
 keywords = ["google", "workspace", "calendar", "dlt", "dlthub"]
 license = { text = "MIT" }
